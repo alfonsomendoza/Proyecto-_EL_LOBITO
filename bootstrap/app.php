@@ -4,6 +4,7 @@ use App\Http\Middleware\CajaAbierta;
 use App\Http\Middleware\CabecerasSeguridad;
 use App\Http\Middleware\EnsureTwoFactorVerified;
 use App\Http\Middleware\PrevenirCachePaginasPrivadas;
+use App\Http\Middleware\TrustProxies;
 use App\Http\Middleware\VerificarDispositivo;
 use App\Http\Middleware\VerificarRolActivo;
 use App\Http\Middleware\VerificarSesionUnica;
@@ -19,6 +20,19 @@ return Application::configure(basePath: dirname(__DIR__))
         health: '/up',
     )
     ->withMiddleware(function (Middleware $middleware): void {
+        /*
+         * Confianza de proxies. Laravel ya incluye TrustProxies en la pila
+         * global; aquí solo se sustituye por la versión de la aplicación, que
+         * lee una lista EXPLÍCITA de IP/redes desde la configuración. Si la
+         * lista está vacía (valor por defecto), ningún encabezado
+         * X-Forwarded-* es aceptado. No se confía en la IP del cliente ni en
+         * comodines.
+         */
+        $middleware->replace(
+            \Illuminate\Http\Middleware\TrustProxies::class,
+            TrustProxies::class
+        );
+
         /*
          * Destinos de las redirecciones de autenticación. Se declaran aquí
          * para no depender de la ruta que figure en `Referer` (que el cliente
