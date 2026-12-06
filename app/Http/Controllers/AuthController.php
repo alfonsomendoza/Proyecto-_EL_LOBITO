@@ -4,14 +4,16 @@ namespace App\Http\Controllers;
 
 use App\Services\AuditService;
 use App\Services\IntentoAccesoService;
+use App\Models\User;
 use App\Services\TwoFactorPolicyService;
 use App\Services\TwoFactorService;
+use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
-use Illuminate\Http\Response;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use Symfony\Component\HttpFoundation\Response;
 
 class AuthController extends Controller
 {
@@ -66,7 +68,7 @@ class AuthController extends Controller
         return response()->view('auth.login');
     }
 
-    protected function panelRutaPorRol($user): string
+    protected function panelRutaPorRol(User $user): string
     {
         $rol = strtoupper((string) ($user->rol?->nombre ?? ''));
 
@@ -76,7 +78,7 @@ class AuthController extends Controller
         };
     }
 
-    protected function respuestaRedireccionAntiCache(string $routeName): Response
+    protected function respuestaRedireccionAntiCache(string $routeName): RedirectResponse
     {
         $respuesta = redirect()->route($routeName);
 
