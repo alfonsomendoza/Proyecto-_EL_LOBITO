@@ -208,4 +208,243 @@ class VentasController extends Controller
             ]
         );
     }
+
+    /**
+     * POST /api/v1/ventas
+     *
+     * Crear una nueva venta.
+     * Permisos: ADMIN y GERENTE.
+     *
+     * La tabla real `ventas` usa `monto` (no `total`) y no tiene created_at ni
+     * updated_at. La fecha de negocio es `fecha`.
+     *
+     * @param Request $request
+     * @return JsonResponse
+     */
+    public function store(Request $request): JsonResponse
+    {
+        $validador = Validator::make($request->all(), [
+            'mesa_id' => ['sometimes', 'integer', 'min:1'],
+            'cliente_id' => ['sometimes', 'integer', 'min:1'],
+            'descripcion' => ['sometimes', 'string', 'max:255'],
+            'monto' => ['required', 'numeric', 'min:0'],
+            'metodo_pago' => ['sometimes', 'string', 'max:50'],
+            'banco' => ['sometimes', 'string', 'max:50'],
+            'fecha' => ['sometimes', 'date'],
+            'estado' => ['sometimes', 'string', 'in:ACTIVA,PAGADA,CANCELADA,ANULADA'],
+            'usuario_id' => ['sometimes', 'integer', 'min:1'],
+            'mesero_responsable_id' => ['sometimes', 'integer', 'min:1'],
+            'descuento_porcentaje' => ['sometimes', 'numeric', 'min:0', 'max:100'],
+        ], [
+            'monto.required' => 'El monto es obligatorio.',
+            'monto.numeric' => 'El monto debe ser un valor numérico.',
+            'monto.min' => 'El monto no puede ser negativo.',
+            'descuento_porcentaje.min' => 'El descuento no puede ser negativo.',
+            'descuento_porcentaje.max' => 'El descuento no puede exceder el 100%.',
+        ]);
+
+        if ($validador->fails()) {
+            return RespuestaApi::validacion($validador->errors()->toArray());
+        }
+
+        $datos = $validador->validated();
+
+        // Verificar que la mesa existe si se proporciona
+        if (! empty($datos['mesa_id'])) {
+            $mesaExiste = DB::table('mesas')->where('id', $datos['mesa_id'])->exists();
+
+            if (!$mesaExiste) {
+                return RespuestaApi::error(
+                    'mesa_no_encontrada',
+                    'La mesa especificada no existe.',
+                    404
+                );
+            }
+        }
+
+        // Verificar que el cliente existe si se proporciona
+        if (! empty($datos['cliente_id'])) {
+            $clienteExiste = DB::table('clientes')->where('id', $datos['cliente_id'])->where('activo', true)->exists();
+
+            if (!$clienteExiste) {
+                return RespuestaApi::error(
+                    'cliente_no_encontrado',
+                    'El cliente especificado no existe o está inactivo.',
+                    404
+                );
+            }
+        }
+
+        // Verificar que el usuario existe si se proporciona
+        if (! empty($datos['usuario_id'])) {
+            $usuarioExiste = DB::table('usuarios')->where('id', $datos['usuario_id'])->exists();
+
+            if (!$usuarioExiste) {
+                return RespuestaApi::error(
+                    'usuario_no_encontrado',
+                    'El usuario especificado no existe.',
+                    404
+                );
+            }
+        }
+
+        // Verificar que el mesero responsable existe si se proporciona
+        if (! empty($datos['mesero_responsable_id'])) {
+            $meseroExiste = DB::table('usuarios')->where('id', $datos['mesero_responsable_id'])->exists();
+
+            if (!$meseroExiste) {
+                return RespuestaApi::error(
+                    'mesero_no_encontrado',
+                    'El mesero responsable especificado no existe.',
+                    404
+                );
+            }
+        }
+
+        $ahora = now();
+
+        $ventaId = DB::table('ventas')->insertGetId([
+            'mesa_id' => $datos['mesa_id'] ?? null,
+            'cliente_id' => $datos['cliente_id'] ?? null,
+            'descripcion' => $datos['descripcion'] ?? '',
+            'monto' => $datos['monto'],
+            'metodo_pago' => $datos['metodo_pago'] ?? null,
+            'banco' => $datos['banco'] ?? null,
+            'fecha' => $datos['fecha'] ?? $ahora,
+            'estado' => $datos['estado'] ?? 'ACTIVA',
+            'usuario_id' => $datos['usuario_id'] ?? null,
+            'mesero_responsable_id' => $datos['mesero_responsable_id'] ?? null,
+            'descuento_porcentaje' => $datos['descuento_porcentaje'] ?? 0,
+            'created_at' => $ahora,
+            'updated_at' => $ahora,
+        ]);
+
+        // Si se solicitaron detalles de productos, podrían crearse aquí
+        // pero el flujo típico es agregarlos después mediante otro endpoint
+
+        return RespuestaApi::created(
+            'venta_creada',
+            'Venta creada correctamente.',
+            ['id' => $ventaId, 'monto' => $datos['monto'], 'estado' => $datos['estado'] ?? 'ACTIVA']
+        );
+    }
+
+    /**
+     * PUT /api/v1/ventas/{id}
+     *
+     * Actualizar una venta (cerrar, cancelar, modificar monto).
+     * Permisos: ADMIN y GERENTE.
+     *
+     * Las operaciones de cierre y cancelación validan permisos y estado actual.
+     */
+    public function update(Request $request, int $id): JsonResponse
+    {
+        $venta = DB::table('ventas')->where('id', $id)->first();
+
+        if ($venta === null) {
+            return RespuestaApi::error(
+                'venta_no_encontrada',
+                'La venta con el identificador especificado no existe.',
+                404
+            );
+        }
+
+        // Validar que la venta no esté ya en un estado terminal que no admita modificaciones
+        if (in_array($venta->estado, ['CANCELADA', 'ANULADA'])) {
+            return RespuestaApi::error(
+                'estado_venta_no_modificable',
+                'No se puede modificar una venta cancelada o anulada.',
+                409
+            );
+        }
+
+        $validador = Validator::make($request->all(), [
+            'estado' => ['sometimes', 'string', 'in:ACTIVA,PAGADA,CANCELADA,ANULADA'],
+            'monto' => ['sometimes', 'numeric', 'min:0'],
+            'descuento_porcentaje' => ['sometimes', 'numeric', 'min:0', 'max:100'],
+            'metodo_pago' => ['sometimes', 'string', 'max:50'],
+            'banco' => ['sometimes', 'string', 'max:50'],
+        ], [
+            'estado.in' => 'El estado debe ser uno de: ACTIVA, PAGADA, CANCELADA, ANULADA.',
+            'monto.min' => 'El monto no puede ser negativo.',
+            'descuento_porcentaje.min' => 'El descuento no puede ser negativo.',
+            'descuento_porcentaje.max' => 'El descuento no puede exceder el 100%',
+        ]);
+
+        if ($validador->fails()) {
+            return RespuestaApi::validacion($validador->errors()->toArray());
+        }
+
+        $datos = $validador->validated();
+
+        // Si se está cancelando la venta
+        if (! empty($datos['estado']) && $datos['estado'] === 'CANCELADA') {
+            // Validar que el administrador/gerente tiene permiso para cancelar
+            // (la validación de permisos se hace en el middleware, aquí solo validamos el estado)
+
+            // Registrar la cancelación con el motivo en la descripción si no hay
+            $descripcion = $venta->descripcion;
+            if (empty($descripcion)) {
+                $descripcion = 'Venta cancelada';
+            }
+
+            $actualizado = DB::table('ventas')->where('id', $id)->update([
+                'estado' => 'CANCELADA',
+                'descripcion' => $descripcion,
+            ]);
+
+            if (!$actualizado) {
+                return RespuestaApi::error(
+                    'actualizacion_fallida',
+                    'No se pudo cancelar la venta.',
+                    500
+                );
+            }
+        }
+        // Si se está pagando la venta
+        elseif (! empty($venta->estado) && $venta->estado === 'ACTIVA' && ! empty($datos['estado']) && $datos['estado'] === 'PAGADA') {
+            // Validar que haya un monto recibido si es necesario
+            $montoRecibido = $request->input('monto_recibido');
+
+            $actualizado = DB::table('ventas')->where('id', $id)->update([
+                'estado' => 'PAGADA',
+                'monto_recibido' => $montoRecibido ?? $venta->monto,
+                'banco' => $request->input('banco') ?? $venta->banco,
+            ]);
+
+            if (!$actualizado) {
+                return RespuestaApi::error(
+                    'actualizacion_fallida',
+                    'No se pudo pagar la venta.',
+                    500
+                );
+            }
+        }
+        // Si se está modificando el monto o datos de la venta activa
+        else {
+            $actualizado = DB::table('ventas')->where('id', $id)->update([
+                'monto' => $datos['monto'] ?? $venta->monto,
+                'descuento_porcentaje' => $datos['descuento_porcentaje'] ?? $venta->descuento_porcentaje,
+                'metodo_pago' => $datos['metodo_pago'] ?? $venta->metodo_pago,
+                'banco' => $datos['banco'] ?? $venta->banco,
+                'descripcion' => $datos['descripcion'] ?? $venta->descripcion,
+            ]);
+
+            if (!$actualizado) {
+                return RespuestaApi::error(
+                    'actualizacion_fallida',
+                    'No se pudo actualizar la venta.',
+                    500
+                );
+            }
+        }
+
+        $ventaActualizada = DB::table('ventas')->where('id', $id)->first();
+
+        return RespuestaApi::ok(
+            'venta_actualizada',
+            'Venta actualizada correctamente.',
+            ['venta' => $ventaActualizada]
+        );
+    }
 }

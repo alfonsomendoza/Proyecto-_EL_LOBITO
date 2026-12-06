@@ -154,4 +154,144 @@ class ClientesController extends Controller
             ['cliente' => $cliente]
         );
     }
+
+    /**
+     * POST /api/v1/clientes
+     *
+     * Crear un nuevo cliente.
+     * Permisos: ADMIN y GERENTE.
+     */
+    public function store(Request $request): JsonResponse
+    {
+        $validador = Validator::make($request->all(), [
+            'nombre' => ['required', 'string', 'max:150'],
+            'telefono' => ['nullable', 'string', 'max:30'],
+            'identificacion' => ['nullable', 'string', 'max:50'],
+            'direccion' => ['nullable', 'string', 'max:255'],
+            'activo' => ['nullable', 'boolean'],
+            'sujeto_retenciones' => ['nullable', 'boolean'],
+        ], [
+            'nombre.required' => 'El nombre es obligatorio.',
+            'nombre.max' => 'El nombre no puede exceder los 150 caracteres.',
+        ]);
+
+        if ($validador->fails()) {
+            return RespuestaApi::validacion($validador->errors()->toArray());
+        }
+
+        $datos = $validador->validated();
+
+        $cliente = DB::table('clientes')->insertGetId([
+            'nombre' => $datos['nombre'],
+            'telefono' => $datos['telefono'] ?? null,
+            'identificacion' => $datos['identificacion'] ?? null,
+            'direccion' => $datos['direccion'] ?? null,
+            'activo' => $datos['activo'] ?? true,
+            'sujeto_retenciones' => $datos['sujeto_retenciones'] ?? false,
+            'creado_en' => now(),
+        ]);
+
+        return RespuestaApi::created(
+            'cliente_creado',
+            'Cliente creado correctamente.',
+            ['id' => $cliente, 'nombre' => $datos['nombre']]
+        );
+    }
+
+    /**
+     * PUT /api/v1/clientes/{id}
+     *
+     * Actualizar un cliente existente.
+     * Permisos: ADMIN y GERENTE.
+     */
+    public function update(Request $request, int $id): JsonResponse
+    {
+        $cliente = DB::table('clientes')->where('id', $id)->first();
+
+        if ($cliente === null) {
+            return RespuestaApi::error(
+                'cliente_no_encontrado',
+                'El cliente con el identificador especificado no existe.',
+                404
+            );
+        }
+
+        $validador = Validator::make($request->all(), [
+            'nombre' => ['sometimes', 'string', 'max:150'],
+            'telefono' => ['sometimes', 'nullable', 'string', 'max:30'],
+            'identificacion' => ['sometimes', 'nullable', 'string', 'max:50'],
+            'direccion' => ['sometimes', 'nullable', 'string', 'max:255'],
+            'activo' => ['sometimes', 'boolean'],
+            'sujeto_retenciones' => ['sometimes', 'boolean'],
+        ], [
+            'nombre.max' => 'El nombre no puede exceder los 150 caracteres.',
+        ]);
+
+        if ($validador->fails()) {
+            return RespuestaApi::validacion($validador->errors()->toArray());
+        }
+
+        $datos = $validador->validated();
+
+        $actualizado = DB::table('clientes')->where('id', $id)->update([
+            'nombre' => $datos['nombre'] ?? $cliente->nombre,
+            'telefono' => $datos['telefono'] ?? $cliente->telefono,
+            'identificacion' => $datos['identificacion'] ?? $cliente->identificacion,
+            'direccion' => $datos['direccion'] ?? $cliente->direccion,
+            'activo' => $datos['activo'] ?? $cliente->activo,
+            'sujeto_retenciones' => $datos['sujeto_retenciones'] ?? $cliente->sujeto_retenciones,
+        ]);
+
+        if (!$actualizado) {
+            return RespuestaApi::error(
+                'actualizacion_fallida',
+                'No se pudo actualizar el cliente.',
+                500
+            );
+        }
+
+        $clienteActualizado = DB::table('clientes')->where('id', $id)->first();
+
+        return RespuestaApi::ok(
+            'cliente_actualizado',
+            'Cliente actualizado correctamente.',
+            ['cliente' => $clienteActualizado]
+        );
+    }
+
+    /**
+     * DELETE /api/v1/clientes/{id}
+     *
+     * Desactivar un cliente (cambio de estado a activo=false).
+     * Permisos: ADMIN y GERENTE.
+     */
+    public function destroy(int $id): JsonResponse
+    {
+        $cliente = DB::table('clientes')->where('id', $id)->first();
+
+        if ($cliente === null) {
+            return RespuestaApi::error(
+                'cliente_no_encontrado',
+                'El cliente con el identificador especificado no existe.',
+                404
+            );
+        }
+
+        // Desactivar en lugar de eliminar (soft delete lógico)
+        $actualizado = DB::table('clientes')->where('id', $id)->update(['activo' => false]);
+
+        if (!$actualizado) {
+            return RespuestaApi::error(
+                'actualizacion_fallida',
+                'No se pudo desactivar el cliente.',
+                500
+            );
+        }
+
+        return RespuestaApi::ok(
+            'cliente_desactivado',
+            'Cliente desactivado correctamente.',
+            ['id' => $id]
+        );
+    }
 }

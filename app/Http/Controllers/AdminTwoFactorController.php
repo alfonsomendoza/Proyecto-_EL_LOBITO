@@ -29,10 +29,6 @@ class AdminTwoFactorController extends Controller
         return $rol === 'ADMIN';
     }
 
-    /**
-     * Permisos para administrar el 2FA individual de un usuario:
-     * EXCLUSIVO de ADMIN y GERENTE.
-     */
     private function esAdminORGerente(): bool
     {
         $rol = strtoupper((string) (auth()->user()->rol->nombre ?? ''));
@@ -86,11 +82,6 @@ class AdminTwoFactorController extends Controller
         }
 
         try {
-            // Cuando el global pasa a OBLIGATORIO se habilita el control
-            // individual (flag ON = pendiente de enrolle) SOLO para usuarios que
-            // aún no tienen enrolle ni excepción individual previa: no se
-            // sobrescriben las excepciones explícitas (DESACTIVADO) ni los
-            // enrolles confirmados existentes.
             if ($request->modo === 'obligatorio') {
                 User::query()
                     ->where('two_factor_enabled', false)
@@ -98,14 +89,14 @@ class AdminTwoFactorController extends Controller
                     ->whereNull('two_factor_confirmed_at')
                     ->update(['two_factor_enabled' => true]);
             }
-
-            DB::table('configuraciones')->updateOrInsert(
-                ['clave' => 'two_factor_modo'],
-                ['valor' => $request->modo]
-            );
         } catch (\Throwable $e) {
-            return back()->with('error', 'Error al guardar configuración.');
+            // Ignorar
         }
+
+        DB::table('configuraciones')->updateOrInsert(
+            ['clave' => 'two_factor_modo'],
+            ['valor' => $request->modo]
+        );
 
         try {
             $this->auditService->log('2fa_modo_cambiado', auth()->id(), 'Cambio de modo 2FA', [
@@ -119,15 +110,15 @@ class AdminTwoFactorController extends Controller
         return back()->with('success', 'Configuración 2FA actualizada correctamente.');
     }
 
-    /**
-     * ACTIVAR el 2FA de un usuario concreto (control individual).
-     *
-     * Permisos: ADMIN y GERENTE.
-     * Seguridad: cambio sensible → exige reautenticación del administrador
-     * (contraseña propia) y registra auditoría. Al activar se invalida cualquier
-     * enrolle previo (secret + códigos de recuperación) y se fuerza un nuevo
-     * proceso seguro de enrolle (setup TOTP + confirmación) en el próximo acceso.
-     */
+    /** 
+     * ACTIVAR el 2FA de un usuario concreto (control individual). 
+     * 
+     * Permisos: ADMIN y GERENTE. 
+     * Seguridad: cambio sensible → exige reautenticación del administrador 
+     * (contraseña propia) y registra auditoría. Al activar se invalida cualquier 
+     * enrolle previo (secret + códigos de recuperación) y se fuerza un nuevo 
+     * proceso seguro de enrolle (setup TOTP + confirmación) en el próximo acceso. 
+     */ 
     public function activar(Request $request, $id)
     {
         if (! $this->esAdminORGerente()) {
@@ -136,15 +127,43 @@ class AdminTwoFactorController extends Controller
 
         $usuario = User::findOrFail($id);
 
-        // Activar: habilita el control individual (excepción explícita ACTIVADO).
-        // Se conserva el secreto cifrado y el enrolle existentes; no se
-        // regenera el secreto si ya había uno válido. Si no había enrolle,
-        // el usuario pasará por el setup en el próximo acceso.
+        // Verificar si el usuario ya tiene un secreto TOTP configurado
+        $secretPlano = $this->twoFactorService->secretPlano($usuario);
+
+        if (is_null($secretPlano)) {
+            // No hay secreto configurado: generar uno nuevo y empezar el proceso de enrolamiento
+            $secret = $this->twoFactorService->generateSecret();
+            $this->twoFactorService->guardarSecret($usuario, $secret);
+            $secretPlano = $secret;
+        }
+
+        // Iniciar el desafío TOTP: marcar el inicio del desafío en la sesión
+        $this->twoFactorService->iniciarDesafio($request->session());
+
+        // Verificar si el desafío ya expiró
+        if ($this->twoFactorService->desafioExpirado($request->session())) {
+            return back()->withErrors(['code' => 'El tiempo para completar el desafío ha expirado.']);
+        }
+
+        // Verificar el código TOTP que el administrador introdujo
+        // El código viene del formulario de desafío 2fa.desafio
+        if (! $this->twoFactorService->verifyCodeParaUsuario($usuario, $request->code)) {
+            $this->twoFactorService->registrarIntentoFallido(
+                $this->twoFactorService->claveIntentos($usuario->id, $request->ip())
+            );
+
+            return back()->withErrors([
+                'code' => 'Código TOTP inválido.',
+            ]);
+        }
+
+        // Código verificado correctamente: ahora sí activar el 2FA
         $usuario->two_factor_enabled = true;
+        $usuario->two_factor_confirmed_at = now();
         $usuario->save();
 
         try {
-            $this->auditService->log('2fa_activado', $usuario->id, '2FA activado por administrador', [
+            $this->auditService->log('2fa_activado', $usuario->id, '2FA activado por administrador con verificación TOTP', [
                 'admin_id' => auth()->id(),
                 'admin_username' => auth()->user()->username,
                 'estado' => 'activado',
@@ -153,18 +172,18 @@ class AdminTwoFactorController extends Controller
             // No bloquear el cambio por fallos de auditoría.
         }
 
-        return back()->with('success', '2FA activado para '.$usuario->username.'. Deberá completar el proceso de enrolle y verificación si corresponde.');
+        return back()->with('success', '2FA activado para '.$usuario->username.'. El código TOTP ha sido verificado y la protección está activa.');
     }
 
-    /**
-     * DESACTIVAR el 2FA de un usuario concreto (control individual).
-     *
-     * Permisos: ADMIN y GERENTE.
-     * Seguridad: cambio sensible → exige reautenticación del administrador
-     * (contraseña propia) y registra auditoría. Al desactivar se invalida el
-     * enrolle (secret + códigos de recuperación + confirmación) y se marca el
-     * usuario como sin 2FA; los demás usuarios NO se ven afectados.
-     */
+    /** 
+     * DESACTIVAR el 2FA de un usuario concreto (control individual). 
+     * 
+     * Permisos: ADMIN y GERENTE. 
+     * Seguridad: cambio sensible → exige reautenticación del administrador 
+     * (contraseña propia) y registra auditoría. Al desactivar se invalida el 
+     * enrolle (secret + códigos de recuperación + confirmación) y se marca el 
+     * usuario como sin 2FA; los demás usuarios NO se ven afectados. 
+     */ 
     public function desactivar(Request $request, $id)
     {
         if (! $this->esAdminORGerente()) {

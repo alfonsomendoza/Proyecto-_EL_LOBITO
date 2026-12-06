@@ -73,6 +73,7 @@ class CuentasController extends Controller
                 'cu.nombre',
                 'cu.total',
                 'cu.descuento',
+                'cu.descuento_motivo',
                 'cu.propina',
                 'cu.estado',
                 'cu.metodo_pago',
@@ -143,7 +144,6 @@ class CuentasController extends Controller
                 'cu.metodo_pago',
                 'cu.banco',
                 'cu.monto_recibido',
-                'cu.cambio',
                 'cu.usuario_cobro',
                 'cu.created_at',
                 'cu.updated_at',
@@ -224,7 +224,6 @@ class CuentasController extends Controller
                     'metodo_pago' => $cuenta->metodo_pago,
                     'banco' => $cuenta->banco,
                     'monto_recibido' => $cuenta->monto_recibido !== null ? (float) $cuenta->monto_recibido : null,
-                    'cambio' => $cuenta->cambio !== null ? (float) $cuenta->cambio : null,
                     'usuario_cobro' => $cuenta->usuario_cobro !== null ? (int) $cuenta->usuario_cobro : null,
                     'created_at' => $cuenta->created_at,
                     'updated_at' => $cuenta->updated_at,
@@ -261,6 +260,353 @@ class CuentasController extends Controller
         return round(
             (float) $cuenta->total - (float) $cuenta->descuento + (float) $cuenta->propina,
             2
+        );
+    }
+
+    /**
+     * POST /api/v1/cuentas
+     *
+     * Abrir una nueva cuenta.
+     * Permisos: ADMIN, GERENTE, CAJERO y MESERO.
+     *
+     * @param Request $request
+     * @return JsonResponse
+     */
+    public function store(Request $request): JsonResponse
+    {
+        $validador = Validator::make($request->all(), [
+            'venta_id' => ['sometimes', 'integer', 'min:1'],
+            'cliente_id' => ['sometimes', 'integer', 'min:1'],
+            'mesa_id' => ['sometimes', 'integer', 'min:1'],
+            'nombre' => ['sometimes', 'string', 'max:100'],
+            'metodo_pago' => ['sometimes', 'string', 'max:50'],
+            'banco' => ['sometimes', 'string', 'max:50'],
+        ], [
+            'venta_id.integer' => 'El ID de venta debe ser un número entero.',
+            'venta_id.min' => 'El ID de venta debe ser mayor a 0.',
+            'mesa_id.integer' => 'El ID de mesa debe ser un número entero.',
+            'mesa_id.min' => 'El ID de mesa debe ser mayor a 0.',
+        ]);
+
+        if ($validador->fails()) {
+            return RespuestaApi::validacion($validador->errors()->toArray());
+        }
+
+        $datos = $validador->validated();
+
+        // Verificar que la venta existe si se proporciona
+        if (! empty($datos['venta_id'])) {
+            $ventaExiste = DB::table('ventas')->where('id', $datos['venta_id'])->exists();
+
+            if (!$ventaExiste) {
+                return RespuestaApi::error(
+                    'venta_no_encontrada',
+                    'La venta especificada no existe.',
+                    404
+                );
+            }
+        }
+
+        // Verificar que la mesa existe si se proporciona
+        if (! empty($datos['mesa_id'])) {
+            $mesaExiste = DB::table('mesas')->where('id', $datos['mesa_id'])->exists();
+
+            if (!$mesaExiste) {
+                return RespuestaApi::error(
+                    'mesa_no_encontrada',
+                    'La mesa especificada no existe.',
+                    404
+                );
+            }
+        }
+
+        // Verificar que el cliente existe si se proporciona
+        if (! empty($datos['cliente_id'])) {
+            $clienteExiste = DB::table('clientes')->where('id', $datos['cliente_id'])->where('activo', true)->exists();
+
+            if (!$clienteExiste) {
+                return RespuestaApi::error(
+                    'cliente_no_encontrado',
+                    'El cliente especificado no existe o está inactivo.',
+                    404
+                );
+            }
+        }
+
+        $ahora = now();
+
+        $cuentaId = DB::table('cuentas')->insertGetId([
+            'venta_id' => $datos['venta_id'] ?? null,
+            'cliente_id' => $datos['cliente_id'] ?? null,
+            'mesa_id' => $datos['mesa_id'] ?? null,
+            'nombre' => $datos['nombre'] ?? 'Cuenta #' . uniqid(),
+            'metodo_pago' => $datos['metodo_pago'] ?? null,
+            'banco' => $datos['banco'] ?? null,
+            'total' => 0,
+            'descuento' => 0,
+            'descuento_motivo' => null,
+            'propina' => 0,
+            'estado' => 'ABIERTA',
+            'monto_recibido' => 0,
+            'cambio' => 0,
+            'usuario_cobro' => auth()->id() ?? null,
+            'created_at' => $ahora,
+            'updated_at' => $ahora,
+        ]);
+
+        return RespuestaApi::created(
+            'cuenta_creada',
+            'Cuenta abierta correctamente.',
+            ['id' => $cuentaId, 'estado' => 'ABIERTA', 'nombre' => 'Cuenta #' . uniqid()]
+        );
+    }
+
+    /**
+     * PUT /api/v1/cuentas/{id}
+     *
+     * Actualizar una cuenta (agregar productos, aplicar descuento/propina, cobrar, cancelar).
+     * Permisos: ADMIN, GERENTE, CAJERO y MESERO.
+     *
+     * Las operaciones disponibles:
+     * - Agregar productos al detalle (via venta_detalle_id)
+     * - Aplicar descuento y propina
+     * - Cobrar la cuenta
+     * - Cancelar la cuenta
+     */
+    public function update(Request $request, int $id): JsonResponse
+    {
+        $cuenta = DB::table('cuentas')->where('id', $id)->first();
+
+        if ($cuenta === null) {
+            return RespuestaApi::error(
+                'cuenta_no_encontrada',
+                'La cuenta con el identificador especificado no existe.',
+                404
+            );
+        }
+
+        // Validar que la cuenta no esté ya en un estado terminal
+        if (in_array($cuenta->estado, ['CANCELADA', 'ANULADA'])) {
+            return RespuestaApi::error(
+                'estado_cuenta_no_modificable',
+                'No se puede modificar una cuenta cancelada o anulada.',
+                409
+            );
+        }
+
+        $validador = Validator::make($request->all(), [
+            'accion' => ['required', 'string', 'in:agregar_producto,ap_descuento_y_propina,cobrar,cancelar'],
+            'venta_detalle_id' => ['sometimes', 'integer', 'min:1'],
+            'cantidad' => ['sometimes', 'integer', 'min:1'],
+            'descuento' => ['sometimes', 'numeric', 'min:0', 'max:999999'],
+            'descuento_motivo' => ['sometimes', 'string', 'max:100'],
+            'propina' => ['sometimes', 'numeric', 'min:0'],
+            'metodo_pago' => ['sometimes', 'string', 'max:50'],
+            'banco' => ['sometimes', 'string', 'max:50'],
+            'monto_recibido' => ['sometimes', 'numeric', 'min:0'],
+        ], [
+            'accion.required' => 'La acción es obligatoria.',
+            'accion.in' => 'Acción no válida. Use: agregar_producto, ap_descuento_y_propina, cobrar o cancelar.',
+            'venta_detalle_id.integer' => 'El ID de detalle de venta debe ser un número entero.',
+            'cantidad.integer' => 'La cantidad debe ser un número entero.',
+            'cantidad.min' => 'La cantidad debe ser al menos 1.',
+            'descuento.min' => 'El descuento no puede ser negativo.',
+            'propina.min' => 'La propina no puede ser negativa.',
+        ]);
+
+        if ($validador->fails()) {
+            return RespuestaApi::validacion($validador->errors()->toArray());
+        }
+
+        $datos = $validador->validated();
+        $ahora = now();
+
+        // Agregar producto a la cuenta
+        if ($datos['accion'] === 'agregar_producto') {
+            $ventaDetalleId = $datos['venta_detalle_id'];
+            $cantidad = $datos['cantidad'] ?? 1;
+
+            if (is_null($ventaDetalleId)) {
+                return RespuestaApi::error(
+                    'venta_detalle_id_requerido',
+                    'El ID de detalle de venta es requerido para agregar un producto.',
+                    422
+                );
+            }
+
+            // Verificar que el detalle de venta existe
+            $detalleVenta = DB::table('venta_detalles')->where('id', $ventaDetalleId)->first();
+
+            if ($detalleVenta === null) {
+                return RespuestaApi::error(
+                    'venta_detalle_no_encontrado',
+                    'El detalle de venta especificado no existe.',
+                    404
+                );
+            }
+
+            // Agregar el producto al detalle de la cuenta
+            $existente = DB::table('cuenta_detalles')
+                ->where('cuenta_id', $cuenta->id)
+                ->where('venta_detalle_id', $ventaDetalleId)
+                ->first();
+
+            if ($existente) {
+                // Ya existe: incrementar la cantidad
+                DB::table('cuenta_detalles')
+                    ->where('cuenta_id', $cuenta->id)
+                    ->where('venta_detalle_id', $ventaDetalleId)
+                    ->increment('cantidad', $cantidad);
+            } else {
+                // Crear nuevo registro
+                DB::table('cuenta_detalles')->insert([
+                    'cuenta_id' => $cuenta->id,
+                    'venta_id' => $cuenta->venta_id,
+                    'venta_detalle_id' => $ventaDetalleId,
+                    'cantidad' => $cantidad,
+                    'subtotal' => $detalleVenta->precio_unitario * $cantidad,
+                    'eliminado' => 0,
+                    'created_at' => $ahora,
+                    'updated_at' => $ahora,
+                ]);
+            }
+
+            // Recalcular el total de la cuenta
+            $totalActual = DB::table('cuenta_detalles')
+                ->where('cuenta_id', $cuenta->id)
+                ->where('eliminado', 0)
+                ->sum(DB::raw('subtotal'));
+
+            DB::table('cuentas')->where('id', $cuenta->id)->update([
+                'total' => $totalActual,
+                'updated_at' => $ahora,
+            ]);
+
+            $cuentaActualizado = DB::table('cuentas')->where('id', $cuenta->id)->first();
+
+            return RespuestaApi::ok(
+                'producto_agregado',
+                'Producto agregado a la cuenta correctamente.',
+                ['cuenta' => ['total_a_cobrar' => $this->calcularTotalACobrar($cuentaActualizado)]]
+            );
+        }
+
+        // Aplicar descuento y propina
+        if ($datos['accion'] === 'ap_descuento_y_propina') {
+            $descuento = $datos['descuento'] ?? 0;
+            $descuentoMotivo = $datos['descuento_motivo'] ?? '';
+            $propina = $datos['propina'] ?? 0;
+
+            // Validaciones
+            if ($descuento < 0) {
+                return RespuestaApi::error(
+                    'descuento_invalido',
+                    'El descuento no puede ser negativo.',
+                    422
+                );
+            }
+
+            if ($propina < 0) {
+                return RespuestaApi::error(
+                    'propina_invalida',
+                    'La propina no puede ser negativa.',
+                    422
+                );
+            }
+
+            // Actualizar la cuenta con el descuento y propina
+            DB::table('cuentas')->where('id', $cuenta->id)->update([
+                'descuento' => $descuento,
+                'descuento_motivo' => $descuentoMotivo,
+                'propina' => $propina,
+                'updated_at' => $ahora,
+            ]);
+
+            $cuentaActualizado = DB::table('cuentas')->where('id', $cuenta->id)->first();
+
+            return RespuestaApi::ok(
+                'descuento_y_propina_aplicada',
+                'Descuento y propina aplicados correctamente.',
+                ['cuenta' => ['total_a_cobrar' => $this->calcularTotalACobrar($cuentaActualizado)]]
+            );
+        }
+
+        // Cobrar la cuenta
+        if ($datos['accion'] === 'cobrar') {
+            $montoRecibido = $datos['monto_recibido'] ?? $cuenta->total;
+
+            // Validar que el monto recibido sea suficiente
+            if ($montoRecibido < $cuenta->total) {
+                return RespuestaApi::error(
+                    'monto_insuficiente',
+                    'El monto recibido es insuficiente para cubrir el total de la cuenta.',
+                    422
+                );
+            }
+
+            $cambio = round($montoRecibido - $cuenta->total, 2);
+
+            // Actualizar la cuenta como pagada
+            DB::table('cuentas')->where('id', $cuenta->id)->update([
+                'estado' => 'PAGADA',
+                'monto_recibido' => $montoRecibido,
+                'cambio' => $cambio,
+                'metodo_pago' => $cuenta->metodo_pago, // Mantener el método de pago original o nulo
+                'banco' => $cuenta->banco,
+                'updated_at' => $ahora,
+            ]);
+
+            // Cerrar la venta asociada si existe
+            if (! is_null($cuenta->venta_id)) {
+                DB::table('ventas')->where('id', $cuenta->venta_id)->update([
+                    'estado' => 'PAGADA',
+                    'updated_at' => $ahora,
+                ]);
+            }
+
+            return RespuestaApi::ok(
+                'cuenta_cobrada',
+                'Cuenta cobrada correctamente.',
+                ['cuenta' => [
+                    'id' => $cuenta->id,
+                    'total_a_cobrar' => 0,
+                    'cambio' => $cambio,
+                    'estado' => 'PAGADA',
+                ]]
+            );
+        }
+
+        // Cancelar la cuenta
+        if ($datos['accion'] === 'cancelar') {
+            // Motivo de cancelación
+            $motivo = $datos['descuento_motivo'] ?? 'Cancelada';
+
+            // Actualizar la cuenta como cancelada
+            DB::table('cuentas')->where('id', $cuenta->id)->update([
+                'estado' => 'CANCELADA',
+                'descuento_motivo' => $motivo,
+                'updated_at' => $ahora,
+            ]);
+
+            // Cerrar la venta asociada si existe
+            if (! is_null($cuenta->venta_id)) {
+                DB::table('ventas')->where('id', $cuenta->venta_id)->update([
+                    'estado' => 'CANCELADA',
+                    'updated_at' => $ahora,
+                ]);
+            }
+
+            return RespuestaApi::ok(
+                'cuenta_cancelada',
+                'Cuenta cancelada correctamente.',
+                ['cuenta' => ['id' => $cuenta->id, 'estado' => 'CANCELADA']]
+            );
+        }
+
+        return RespuestaApi::error(
+            'accion_no_identificada',
+            'No se pudo identificar la acción a realizar.',
+            400
         );
     }
 }
