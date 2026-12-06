@@ -188,6 +188,15 @@ document.addEventListener('DOMContentLoaded', function () {
                     </a>
                 </li>
                 @endif
+                {{-- Panel temporal de estado de la API v1: solo ADMIN y GERENTE
+                     (la autorización real se valida en ApiEstadoController). --}}
+                @if (in_array($rol, ['ADMIN', 'GERENTE']))
+                <li>
+                    <a href="{{ route('admin.api.estado') }}" class="{{ request()->routeIs('admin.api.*') ? 'active' : '' }}">
+                        <i class="fas fa-plug"></i> API REST
+                    </a>
+                </li>
+                @endif
                 <li>
                     <a href="{{ route('backups.index') }}" class="{{ request()->routeIs('backups.index') ? 'active' : '' }}">
                         <i class="fas fa-database"></i> Copias de Seguridad

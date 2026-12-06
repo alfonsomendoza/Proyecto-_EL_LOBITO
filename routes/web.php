@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Controllers\Admin\ApiEstadoController;
 use App\Http\Controllers\AdminCodigo2FAController;
 use App\Http\Controllers\AdminTwoFactorController;
 use App\Http\Controllers\AuthController;
@@ -446,4 +447,17 @@ Route::middleware(['auth', 'caja.abierta'])->group(function () {
 
     Route::post('/configuracion-fiscal/api', [ConfiguracionFiscalController::class, 'actualizar'])
         ->name('configuracion.fiscal.api');
+});
+
+/*
+|--------------------------------------------------------------------------
+| PANEL TEMPORAL DE ESTADO DE LA API v1
+|--------------------------------------------------------------------------
+| Solo lectura y solo para ADMIN/GERENTE (validado en el controlador).
+| Se registra fuera de `caja.abierta` para poder revisar el estado de la API
+| aunque la caja esté cerrada. No crea tokens ni inicia sesión de API.
+*/
+Route::middleware(['auth'])->group(function () {
+    Route::get('/admin/api', [ApiEstadoController::class, 'index'])
+        ->name('admin.api.estado');
 });
