@@ -1,21 +1,29 @@
 <?php
 
+use App\Http\Middleware\Api\AutenticarApi;
 use App\Http\Middleware\CajaAbierta;
 use App\Http\Middleware\CabecerasSeguridad;
+use App\Http\Middleware\CookiesSeguraPorEsquema;
 use App\Http\Middleware\EnsureTwoFactorVerified;
 use App\Http\Middleware\PrevenirCachePaginasPrivadas;
 use App\Http\Middleware\TrustProxies;
 use App\Http\Middleware\VerificarDispositivo;
 use App\Http\Middleware\VerificarRolActivo;
+use App\Http\Middleware\VerificarSesionGlobalWeb;
 use App\Http\Middleware\VerificarSesionUnica;
+use App\Support\RespuestaApi;
+use Illuminate\Auth\AuthenticationException;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
+use Illuminate\Http\Exceptions\ThrottleRequestsException;
 use Illuminate\Http\Request;
+use Illuminate\Validation\ValidationException;
 
 return Application::configure(basePath: dirname(__DIR__))
     ->withRouting(
         web: __DIR__.'/../routes/web.php',
+        api: __DIR__.'/../routes/api.php',
         commands: __DIR__.'/../routes/console.php',
         health: '/up',
     )
@@ -63,7 +71,12 @@ return Application::configure(basePath: dirname(__DIR__))
         // mostrar una copia cacheada de una pantalla privada.
         $middleware->alias([
             'caja.abierta' => CajaAbierta::class,
+            'api.autenticado' => AutenticarApi::class,
         ]);
+
+        // El grupo `api` de Laravel solo aplica throttle si se le asigna un
+        // limitador con nombre. Se define en AppServiceProvider.
+        $middleware->throttleApi('api');
 
         $middleware->web(append: [
             CabecerasSeguridad::class,
@@ -73,6 +86,11 @@ return Application::configure(basePath: dirname(__DIR__))
             VerificarRolActivo::class,
             VerificarDispositivo::class,
             EnsureTwoFactorVerified::class,
+            // Puente con la sesión global única (web + Flutter). Va al final:
+            // solo se ejecuta cuando el segundo factor ya está resuelto.
+            VerificarSesionGlobalWeb::class,
+            // Ajusta la cookie Secure según el esquema real de cada host.
+            CookiesSeguraPorEsquema::class,
         ]);
 
         // AuthenticateSession está en la lista de prioridad del kernel (por su
@@ -87,5 +105,35 @@ return Application::configure(basePath: dirname(__DIR__))
         );
     })
     ->withExceptions(function (Exceptions $exceptions): void {
-        //
+        /*
+         * La API v1 siempre responde con el mismo contrato JSON, incluso
+         * cuando la excepción la lanza un middleware (token ausente o
+         * expirado, validación, throttle). Nunca se devuelve una traza ni el
+         * mensaje interno de una excepción.
+         */
+        $exceptions->render(function (AuthenticationException $e, Request $request) {
+            if ($request->is('api/*')) {
+                return RespuestaApi::error('no_autenticado', 'Debes iniciar sesión.', 401);
+            }
+        });
+
+        $exceptions->render(function (ValidationException $e, Request $request) {
+            if ($request->is('api/*')) {
+                return RespuestaApi::validacion($e->errors());
+            }
+        });
+
+        $exceptions->render(function (ThrottleRequestsException $e, Request $request) {
+            if ($request->is('api/*')) {
+                $retry = $e->getHeaders()['Retry-After'] ?? null;
+
+                return RespuestaApi::error(
+                    'demasiadas_solicitudes',
+                    'Demasiadas solicitudes. Inténtalo de nuevo en unos segundos.',
+                    429,
+                    [],
+                    ['retry_after' => $retry]
+                );
+            }
+        });
     })->create();

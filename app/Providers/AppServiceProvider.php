@@ -6,9 +6,14 @@ use App\Services\Backup\CompositeDumper;
 use App\Services\Backup\DatabaseDumper;
 use App\Services\Backup\MysqldumpDumper;
 use App\Services\Backup\PdoDumper;
+use App\Models\TokenAcceso;
+use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\URL;
 use Illuminate\Support\ServiceProvider;
+use Illuminate\Support\Str;
+use Laravel\Sanctum\Sanctum;
 
 class AppServiceProvider extends ServiceProvider
 {
@@ -41,6 +46,14 @@ class AppServiceProvider extends ServiceProvider
      */
     public function boot(): void
     {
+        /*
+         * Sanctum usa un modelo propio para que cada token se pueda vincular
+         * a `sesiones_globales` y revocar de inmediato al cerrar la sesión.
+         */
+        Sanctum::usePersonalAccessTokenModel(TokenAcceso::class);
+
+        $this->limitesApi();
+
         // En el primer arranque la petición ya está enlazada por el kernel.
         if ($this->app->bound('request')) {
             $this->configurarOrigenUrls($this->app->make('request'));
@@ -50,6 +63,35 @@ class AppServiceProvider extends ServiceProvider
         // el rebinding evita que quede el origen de la anterior.
         $this->app->rebinding('request', function ($app, Request $request): void {
             $this->configurarOrigenUrls($request);
+        });
+    }
+
+    /**
+     * Limitadores de la API v1. Se aplican en rutas y en el grupo `api`.
+     * No sustituyen al bloqueo de credenciales de IntentoAccesoService:
+     * son una primera barrera contra ráfagas.
+     */
+    private function limitesApi(): void
+    {
+        RateLimiter::for('api', function (Request $request): Limit {
+            return Limit::perMinute(60)->by(
+                $request->user()?->id ? 'usuario:'.$request->user()->id : 'ip:'.$request->ip()
+            );
+        });
+
+        RateLimiter::for('api-login', function (Request $request): array {
+            $usuario = Str::lower(trim((string) (
+                $request->input('usuario') ?? $request->input('username') ?? ''
+            )));
+
+            return [
+                Limit::perMinute(10)->by('login-ip:'.$request->ip()),
+                Limit::perMinute(5)->by('login-usuario:'.$usuario.'|'.$request->ip()),
+            ];
+        });
+
+        RateLimiter::for('api-2fa', function (Request $request): Limit {
+            return Limit::perMinute(15)->by('2fa:'.$request->ip());
         });
     }
 
@@ -131,14 +173,32 @@ class AppServiceProvider extends ServiceProvider
     }
 
     /**
-     * Hosts locales permitidos: nombres loopback y direcciones IP privadas,
-     * de loopback o link-local definidas por RFC. No se inventa ninguna IP
-     * concreta de la red: cualquier IP privada es válida mientras dure.
+     * Hosts locales permitidos: nombres loopback, la lista explícita de
+     * `config/hosts.php` (por defecto el-lobito.test) y direcciones IP
+     * privadas, de loopback o link-local definidas por RFC.
+     *
+     * No se aceptan comodines. Para una IP LAN concreta se añade a
+     * APP_HOSTS_PERMITIDOS; el resto de IP privadas sigue funcionando porque
+     * el POS ya se usaba por IP dentro de la red local.
      */
     private function esHostLocalPermitido(string $host): bool
     {
         if (in_array($host, ['localhost', '127.0.0.1', '::1'], true)) {
             return true;
+        }
+
+        if (str_contains($host, '*')) {
+            return false;
+        }
+
+        $permitidos = config('hosts.permitidos', []);
+
+        if (is_array($permitidos)) {
+            foreach ($permitidos as $permitido) {
+                if (is_string($permitido) && strtolower(trim($permitido)) === $host) {
+                    return true;
+                }
+            }
         }
 
         if (filter_var($host, FILTER_VALIDATE_IP) === false) {

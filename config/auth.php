@@ -42,6 +42,16 @@ return [
             'driver' => 'session',
             'provider' => 'users',
         ],
+
+        /*
+         * API v1 para Flutter: token Bearer de Sanctum, sin sesión PHP.
+         * El provider se resuelve con el modelo App\Models\User y la columna
+         * `password_hash` (ver getAuthPassword/getAuthPasswordName).
+         */
+        'sanctum' => [
+            'driver' => 'sanctum',
+            'provider' => null,
+        ],
     ],
 
     /*

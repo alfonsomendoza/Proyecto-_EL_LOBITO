@@ -4,6 +4,8 @@ namespace App\Http\Controllers;
 
 use App\Services\AuditService;
 use App\Services\IntentoAccesoService;
+use App\Services\SesionGlobalService;
+use App\Models\SesionGlobal;
 use App\Models\User;
 use App\Services\TwoFactorPolicyService;
 use App\Services\TwoFactorService;
@@ -25,16 +27,20 @@ class AuthController extends Controller
 
     protected IntentoAccesoService $intentoAcceso;
 
+    protected ?SesionGlobalService $sesiones;
+
     public function __construct(
         ?AuditService $auditService = null,
         ?TwoFactorPolicyService $twoFactorPolicy = null,
         ?TwoFactorService $twoFactorService = null,
-        ?IntentoAccesoService $intentoAcceso = null
+        ?IntentoAccesoService $intentoAcceso = null,
+        ?SesionGlobalService $sesiones = null
     ) {
         $this->auditService = $auditService ?? app(AuditService::class);
         $this->twoFactorPolicy = $twoFactorPolicy ?? app(TwoFactorPolicyService::class);
         $this->twoFactorService = $twoFactorService ?? app(TwoFactorService::class);
         $this->intentoAcceso = $intentoAcceso ?? app(IntentoAccesoService::class);
+        $this->sesiones = $sesiones ?? app(SesionGlobalService::class);
     }
 
     /*
@@ -175,7 +181,24 @@ class AuthController extends Controller
             }
             $request->session()->save();
 
-            // SESIÓN ÚNICA: se rechaza el segundo dispositivo.
+            // --- NUEVA COMPROBACIÓN: Sesión global existente ---
+// Si ya existe una sesión global vigente para este usuario desde otra plataforma,
+// rechazamos el login ANTES de tocar usuarios.session_id, evitando reservas parciales.
+// Esta comprobación usa la misma lógica que SesionGlobalService::reclamar()
+ // para decidir si una sesión es "reclamable" o debe bloquear el nuevo login.
+if ($this->sesionGlobalBloqueaNuevoLogin(Auth::id(), $request->session()->getId())) {
+    $this->auditService->log('login_rechazado', Auth::id(), 'Sesión activa en otro equipo', ['username' => $request->usuario], $request);
+    Auth::logout();
+    $request->session()->invalidate();
+    $request->session()->regenerateToken();
+    $request->session()->save();
+
+    return redirect()->route('login')->withErrors([
+        'usuario' => 'Este usuario ya tiene una sesión activa en otro equipo. Primero cierra esa sesión para poder entrar.',
+    ]);
+}
+
+// SESIÓN ÚNICA: se rechaza el segundo dispositivo.
             // La sesión que ya estaba trabajando permanece intacta.
             if (! $this->tomarSesionUnica($request)) {
                 $this->auditService->log('login_rechazado', Auth::id(), 'Sesión activa en otro equipo', ['username' => $request->usuario], $request);
@@ -223,12 +246,36 @@ class AuthController extends Controller
                 // Si ya lo tiene configurado, debe hacer el challenge
                 $this->twoFactorService->iniciarDesafio($request->session(), true);
 
+                // Crear reserva PENDIENTE_2FA en sesiones_globales
+                $sesion = $this->sesiones->reclamar(
+                    Auth::id(),
+                    'web',
+                    $request->session()->getId(),
+                    $request,
+                    true
+                );
+                if ($sesion) {
+                    $request->session()->put('sesion_global_id', $sesion->id);
+                }
+
                 return redirect()->route('2fa.challenge');
             }
 
             // Si no se exige 2FA según política, marcar como verificado con
             // la marca temporal y el sello de la política vigente.
             $this->twoFactorService->marcarSesionVerificada($request->session(), $user);
+
+            // Crear sesión global ACTIVA (no requiere 2FA)
+            $sesion = $this->sesiones->reclamar(
+                Auth::id(),
+                'web',
+                $request->session()->getId(),
+                $request,
+                false
+            );
+            if ($sesion) {
+                $request->session()->put('sesion_global_id', $sesion->id);
+            }
 
             return redirect()->route('inicio');
         }
@@ -287,6 +334,10 @@ class AuthController extends Controller
                 // No impedir el logout por fallo de auditoría
             }
         }
+
+        // Cerrar sesión global única asociada a esta sesión PHP.
+        // Revoca la sesión global y sus tokens vinculados antes de cerrar la sesión PHP.
+        $this->sesiones->cerrarPorWeb($request->session()->getId());
 
         // Cerramos la sesión del usuario.
         Auth::logout();
@@ -448,6 +499,74 @@ class AuthController extends Controller
         return Schema::hasTable('usuarios')
             && Schema::hasColumn('usuarios', 'session_id')
             && Schema::hasColumn('usuarios', 'ultima_actividad');
+    }
+
+    /**
+     * Comprueba si existe una sesión global vigente que bloquee un nuevo login.
+     *
+     * Devuelve true si hay una sesión vigente en `sesiones_globales` que no sea
+     * la misma sesión web actual (misma plataforma y session_id_web coincidente).
+     * En ese caso, el nuevo login debe rechazarse para evitar reservas parciales
+     * entre `usuarios.session_id` y `sesiones_globales`.
+     *
+     * La lógica replica la decisión de reclamar(): una sesión es "reclamable"
+     * (se puede reemplazar) cuando ha expirado su actividad o está PENDIENTE_2FA
+     * sin fecha. Si la sesión está ACTIVA y con actividad reciente, NO es reclamable
+     * y el nuevo login debe bloquearse.
+     *
+     * Esta comprobación se ejecuta ANTES de tomarSesionUnica() para garantizar
+     * atomicidad: si devolvemos true (bloqueo), ningún campo legacy se modificará.
+     */
+    private function sesionGlobalBloqueaNuevoLogin(int $usuarioId, string $currentSessionId): bool
+    {
+        // Si la tabla global aún no existe, no hay conflicto posible con ella.
+        if (! $this->sesiones->tablaDisponible()) {
+            return false;
+        }
+
+        // Buscar sesión vigente del usuario en sesiones_globales.
+        $vigente = SesionGlobal::query()
+            ->where('usuario_id', $usuarioId)
+            ->where('vigente', 1)
+            ->first();
+
+        // Si no hay sesión vigente global, no hay conflicto.
+        if ($vigente === null) {
+            return false;
+        }
+
+        // Si la sesión web coincide con la sesión PHP actual (misma plataforma y
+        // session_id_web hash-igual), es la sesión actual: no bloquear, dejará
+        // que tomarSesionUnica() y reclamar() la gestionen correctamente.
+        $mismaSesionWeb = $currentSessionId !== null
+            && $vigente->session_id_web !== null
+            && hash_equals((string) $vigente->session_id_web, $currentSessionId);
+
+        if ($mismaSesionWeb) {
+            return false;
+        }
+
+        // La sesión vigente NO debe bloquear si está abandonada. Se replica la
+        // misma regla que SesionGlobalService::estaReclamable():
+        //  - PENDIENTE_2FA sin expiración o ya vencida, o
+        //  - sin actividad dentro de la ventana de MINUTOS_INACTIVIDAD.
+        // En esos casos el login continúa y `reclamar()` cierra la fila vieja
+        // como EXPIRADA y crea una nueva. Una sesión realmente EN USO sigue
+        // bloqueando el segundo acceso (protección de sesión única intacta).
+        $limite = now()->subMinutes(SesionGlobalService::MINUTOS_INACTIVIDAD);
+
+        $abandonada = ($vigente->estado === SesionGlobalService::ESTADO_PENDIENTE
+                && ($vigente->expira_en === null || $vigente->expira_en->lte(now())))
+            || $vigente->ultima_actividad === null
+            || $vigente->ultima_actividad->lte($limite);
+
+        if ($abandonada) {
+            return false;
+        }
+
+        // Hay una sesión global vigente y EN USO desde otro equipo/portal.
+        // Bloquear el nuevo login para evitar sesiones simultáneas.
+        return true;
     }
 
     /**
