@@ -348,7 +348,6 @@ class CuentasController extends Controller
             'propina' => 0,
             'estado' => 'ABIERTA',
             'monto_recibido' => 0,
-            'cambio' => 0,
             'usuario_cobro' => auth()->id() ?? null,
             'created_at' => $ahora,
             'updated_at' => $ahora,
